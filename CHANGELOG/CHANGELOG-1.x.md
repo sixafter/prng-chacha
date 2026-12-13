@@ -19,6 +19,20 @@ Date format: `YYYY-MM-DD`
 
 ---
 
+## [1.21.0] - 2026-12-13
+
+### Added
+### Changed
+- **debt:** Upgraded dependencies to their latest stable versions.
+
+### Deprecated
+### Removed
+### Fixed
+### Security
+- **risk:** Upgraded to `golang.org/x/crypto` `v0.61.0`.
+
+---
+
 ## [1.20.0] - 2026-12-06
 
 ### Added
@@ -425,7 +439,8 @@ Date format: `YYYY-MM-DD`
 ### Fixed
 ### Security
 
-[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.20.0...HEAD
+[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.21.0...HEAD
+[1.21.0]: https://github.com/sixafter/prng-chacha/compare/v1.20.0...v1.21.0
 [1.20.0]: https://github.com/sixafter/prng-chacha/compare/v1.19.0...v1.20.0
 [1.19.0]: https://github.com/sixafter/prng-chacha/compare/v1.18.0...v1.19.0
 [1.18.0]: https://github.com/sixafter/prng-chacha/compare/v1.17.1...v1.18.0
