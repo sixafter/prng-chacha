@@ -11,6 +11,8 @@ Date format: `YYYY-MM-DD`
 ## [Unreleased]
 
 ### Added
+- **feature:** Added the `test-race` make target, which runs the unit tests with the race detector, and a CI step that runs it.
+
 ### Changed
 ### Deprecated
 ### Removed
