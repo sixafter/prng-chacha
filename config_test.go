@@ -27,6 +27,7 @@ func TestConfig_DefaultConfig(t *testing.T) {
 	cfg := DefaultConfig()
 	is.Equal(uint64(1<<30), cfg.MaxBytesPerKey, "DefaultConfig.MaxBytesPerKey should be 1GiB")
 	is.Equal(3, cfg.MaxInitRetries, "DefaultConfig.MaxInitRetries should be 3")
+	is.False(cfg.EnableStats, "DefaultConfig.EnableStats should be false")
 }
 
 // TestConfig_WithMaxBytesPerKey ensures that the WithMaxBytesPerKey option
@@ -211,6 +212,7 @@ func TestConfig_AllOptions(t *testing.T) {
 		WithEnableKeyRotation(true),
 		WithDefaultBufferSize(321),
 		WithMaxRekeyBackoff(1234 * time.Millisecond),
+		WithStats(true),
 	}
 	for _, opt := range opts {
 		opt(&cfg)
@@ -224,4 +226,17 @@ func TestConfig_AllOptions(t *testing.T) {
 	is.True(cfg.EnableKeyRotation)
 	is.Equal(321, cfg.DefaultBufferSize)
 	is.Equal(1234*time.Millisecond, cfg.MaxRekeyBackoff)
+	is.True(cfg.EnableStats)
+}
+
+// TestConfig_WithStats checks that the WithStats option toggles EnableStats.
+func TestConfig_WithStats(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	cfg := DefaultConfig()
+	WithStats(true)(&cfg)
+	is.True(cfg.EnableStats, "WithStats(true) should set EnableStats to true")
+	WithStats(false)(&cfg)
+	is.False(cfg.EnableStats, "WithStats(false) should set EnableStats to false")
 }

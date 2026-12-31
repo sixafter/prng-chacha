@@ -19,6 +19,24 @@ Date format: `YYYY-MM-DD`
 
 ---
 
+## [1.24.0] - 2026-12-31
+
+### Added
+- **feature:** Added the `WithStats` option to enable collection of runtime statistics.
+
+### Changed
+- **debt:** Upgraded CI dependencies to their latest stable versions.
+- **feature:** Runtime statistics are now off by default to improve concurrent read throughput. `Stats` reports zero for all values unless enabled with `WithStats(true)`.
+- **feature:** Added `Stats` to `Interface`. Any custom implementation or mock of `Interface` must add this method.
+
+### Deprecated
+### Removed
+### Fixed
+### Security
+- **defect:** Fixed a race condition in key rotation that caused `Read` to intermittently return predictable output when rotation is enabled (`WithEnableKeyRotation(true)`). Key rotation is disabled by default, and the global `Reader` is not affected.
+
+---
+
 ## [1.23.0] - 2026-12-24
 
 ### Added
@@ -467,7 +485,8 @@ Date format: `YYYY-MM-DD`
 ### Fixed
 ### Security
 
-[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.23.0...HEAD
+[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.24.0...HEAD
+[1.24.0]: https://github.com/sixafter/prng-chacha/compare/v1.23.0...v1.24.0
 [1.23.0]: https://github.com/sixafter/prng-chacha/compare/v1.22.0...v1.23.0
 [1.22.0]: https://github.com/sixafter/prng-chacha/compare/v1.21.0...v1.22.0
 [1.21.0]: https://github.com/sixafter/prng-chacha/compare/v1.20.0...v1.21.0
