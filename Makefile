@@ -30,6 +30,10 @@ deps: ## Get the dependencies and vendor
 test: ## Execute unit tests
 	$(GO_TEST) -v ./...
 
+.PHONY: test-race
+test-race: ## Execute unit tests with the race detector
+	$(GO_TEST) -race -count=1 ./...
+
 .PHONY: fuzz
 fuzz: ## Run each Go fuzz test individually (10s per test)
 	@for fuzz in Fuzz_PRNG_Read Fuzz_NewReader; do \
