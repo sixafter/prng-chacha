@@ -7,6 +7,8 @@ package prng
 
 import (
 	"fmt"
+	"runtime"
+	"sync/atomic"
 	"testing"
 )
 
@@ -53,6 +55,21 @@ func BenchmarkPRNG_ReadSerial(b *testing.B) {
 	}
 }
 
+// goroutineBuffers allocates one buffer for each of n goroutines, and returns a function that hands
+// them out. Sharing a buffer would measure cores competing for its memory instead of Read.
+//
+// Call it before b.ResetTimer so that the buffers are not counted as allocations.
+func goroutineBuffers(n, size int) func() []byte {
+	buffers := make([][]byte, n)
+	for i := range buffers {
+		// Round up to 128 bytes so that no two buffers share a cache line.
+		buffers[i] = make([]byte, size, (size+127)&^127)
+	}
+
+	var next atomic.Int64
+	return func() []byte { return buffers[next.Add(1)-1] }
+}
+
 func BenchmarkPRNG_ReadConcurrent(b *testing.B) {
 	bufferSizes := []int{16, 21, 32, 64, 100, 256, 512, 1000, 4096, 16384}
 	goroutineCounts := []int{2, 4, 8, 16, 32, 64, 128}
@@ -60,11 +77,12 @@ func BenchmarkPRNG_ReadConcurrent(b *testing.B) {
 		for _, gc := range goroutineCounts {
 			size, gc := size, gc
 			b.Run(fmt.Sprintf("Concurrent_Read_%dBytes_%dGoroutines", size, gc), func(b *testing.B) {
-				buffer := make([]byte, size)
+				nextBuffer := goroutineBuffers(gc*runtime.GOMAXPROCS(0), size)
 				b.SetParallelism(gc)
 				b.ReportAllocs()
 				b.ResetTimer()
 				b.RunParallel(func(pb *testing.PB) {
+					buffer := nextBuffer()
 					for pb.Next() {
 						_, err := Reader.Read(buffer)
 						if err != nil {
@@ -148,13 +166,14 @@ func BenchmarkPRNG_ReadConcurrentVariableSizes(b *testing.B) {
 				if err != nil {
 					b.Fatalf("NewReader failed: %v", err)
 				}
-				buffer := make([]byte, size)
+				nextBuffer := goroutineBuffers(gc*runtime.GOMAXPROCS(0), size)
 				b.SetParallelism(gc)
 				b.ReportAllocs()
 				b.ResetTimer()
 				b.RunParallel(func(pb *testing.PB) {
+					buffer := nextBuffer()
 					for pb.Next() {
-						_, err = rdr.Read(buffer)
+						_, err := rdr.Read(buffer)
 						if err != nil {
 							b.Fatalf("Read failed: %v", err)
 						}

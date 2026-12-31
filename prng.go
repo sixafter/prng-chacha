@@ -34,6 +34,10 @@ var (
 	ErrMaxRekeyBackoffTooSmall   = fmt.Errorf("prng: MaxRekeyBackoff must be >= RekeyBackoff")
 )
 
+// maxBytesPerCipher is the most output that one ChaCha20 key and nonce can produce: 2^32 blocks
+// of 64 bytes (256 GiB). The cipher panics if asked for more.
+const maxBytesPerCipher uint64 = 1 << 38
+
 // Reader is a global, cryptographically secure random source.
 // It is initialized at package load time and is safe for concurrent use.
 // If initialization fails (e.g., crypto/rand is unavailable), the package will panic.
@@ -358,13 +362,19 @@ type prng struct {
 	zero []byte
 
 	// usage tracks the total number of bytes output under the current key.
-	// Once usage exceeds maxBytesPerKey, we trigger an asynchronous rekey.
+	// It never exceeds maxBytesPerCipher; Read replaces the cipher first.
+	// If key rotation is enabled, we also trigger an asynchronous rekey once
+	// usage exceeds MaxBytesPerKey.
 	usage uint64
 
 	// rekeying is a 0/1 flag (set via atomic CAS) to ensure only one rekey is
 	// in progress at a time. It stays set until the replacement cipher is
 	// installed, or until asyncRekey gives up.
 	rekeying atomic.Uint32
+
+	// Pad to 128 bytes so that no two instances share a cache line. Read updates usage
+	// every time, which would otherwise slow down reads on other cores.
+	_ [56]byte
 }
 
 // Read fills the provided byte slice `b` with cryptographically secure random data.
@@ -377,6 +387,15 @@ func (p *prng) Read(buf []byte) (int, error) {
 	// Switch to the replacement cipher, if a background rekey has prepared one.
 	if p.next.Load() != nil {
 		p.installNextCipher()
+	}
+
+	// Replace the cipher if it cannot produce n more bytes, because an exhausted cipher panics.
+	if uint64(n) > maxBytesPerCipher-p.usage {
+		stream, err := newCipher()
+		if err != nil {
+			return 0, err
+		}
+		p.replaceCipher(stream)
 	}
 	stream := p.cipher
 
@@ -395,14 +414,12 @@ func (p *prng) Read(buf []byte) (int, error) {
 		stream.XORKeyStream(buf, buf)
 	}
 
-	// Optionally, track key usage and trigger rekeying.
-	if p.config.EnableKeyRotation {
-		p.usage += uint64(n)
-		// If usage exceeds threshold, attempt async rekey.
-		if p.usage > p.config.MaxBytesPerKey {
-			if p.rekeying.CompareAndSwap(0, 1) {
-				go p.asyncRekey()
-			}
+	p.usage += uint64(n)
+
+	// If key rotation is enabled and usage exceeds the threshold, attempt async rekey.
+	if p.config.EnableKeyRotation && p.usage > p.config.MaxBytesPerKey {
+		if p.rekeying.CompareAndSwap(0, 1) {
+			go p.asyncRekey()
 		}
 	}
 
@@ -414,14 +431,19 @@ func (p *prng) Read(buf []byte) (int, error) {
 //
 // It must be called only by the goroutine that owns p, and only when p.next is non-nil.
 func (p *prng) installNextCipher() {
+	p.replaceCipher(p.next.Swap(nil))
+	p.rekeying.Store(0)
+}
+
+// replaceCipher makes stream the active cipher and wipes the old cipher's key material.
+// It must be called only by the goroutine that owns p.
+func (p *prng) replaceCipher(stream *chacha20.Cipher) {
 	old := p.cipher
-	p.cipher = p.next.Swap(nil)
+	p.cipher = stream
 	p.usage = 0
 
 	// Wipe the memory of the old cipher (zero out struct fields).
 	*old = chacha20.Cipher{}
-
-	p.rekeying.Store(0)
 }
 
 // Stats returns runtime statistics about this PRNG instance, including
