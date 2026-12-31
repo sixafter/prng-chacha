@@ -19,6 +19,20 @@ Date format: `YYYY-MM-DD`
 
 ---
 
+## [1.24.1] - 2026-12-31
+
+### Added
+### Changed
+### Deprecated
+### Removed
+### Fixed
+- **defect:** Fixed a panic (`chacha20: counter overflow`) in `Read`, including the global `Reader`, once a single pooled PRNG instance had produced 256 GiB with one key. `Read` now switches to a new key before that limit, even when key rotation is disabled.
+- **defect:** Fixed the `signature-verify` make target, which compared module checksums instead of verifying the release signatures.
+
+### Security
+
+---
+
 ## [1.24.0] - 2026-12-31
 
 ### Added
@@ -485,7 +499,8 @@ Date format: `YYYY-MM-DD`
 ### Fixed
 ### Security
 
-[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.24.0...HEAD
+[Unreleased]: https://github.com/sixafter/prng-chacha/compare/v1.24.1...HEAD
+[1.24.1]: https://github.com/sixafter/prng-chacha/compare/v1.24.0...v1.24.1
 [1.24.0]: https://github.com/sixafter/prng-chacha/compare/v1.23.0...v1.24.0
 [1.23.0]: https://github.com/sixafter/prng-chacha/compare/v1.22.0...v1.23.0
 [1.22.0]: https://github.com/sixafter/prng-chacha/compare/v1.21.0...v1.22.0

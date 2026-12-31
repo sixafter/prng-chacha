@@ -7,8 +7,12 @@ package prng
 
 import (
 	"bytes"
+	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
+	"os"
+	"os/exec"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -710,4 +714,149 @@ func Test_PRNG_Stats_Disabled(t *testing.T) {
 	is.NoError(err)
 	is.Eventually(func() bool { return p.next.Load() != nil }, 5*time.Second, time.Millisecond)
 	is.Zero(rotations.Load(), "key rotations should not be counted")
+}
+
+// nearlyExhausted returns a PRNG whose cipher has only the given number of 64-byte blocks left,
+// as if it had already produced almost 256 GiB.
+func nearlyExhausted(t *testing.T, cfg *Config, blocks uint32) *prng {
+	t.Helper()
+
+	p, err := newPRNG(cfg, nil)
+	if err != nil {
+		t.Fatalf("newPRNG failed: %v", err)
+	}
+	p.cipher.SetCounter(-blocks) // 2^32 - blocks
+	p.usage = 1<<38 - uint64(blocks)*64
+	return p
+}
+
+// Test_PRNG_ReadPastCipherLimit is a regression test for a panic ("chacha20: counter overflow")
+// that occurred once a single cipher had produced 256 GiB. Read must switch to a new cipher.
+func Test_PRNG_ReadPastCipherLimit(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name  string
+		setup func(cfg *Config)
+	}{
+		{"Default", func(*Config) {}},
+		{"ZeroBuffer", func(cfg *Config) { cfg.UseZeroBuffer = true }},
+		{"RotationThresholdAboveLimit", func(cfg *Config) {
+			cfg.EnableKeyRotation = true
+			cfg.MaxBytesPerKey = 1 << 40
+		}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			is := assert.New(t)
+
+			cfg := DefaultConfig()
+			tc.setup(&cfg)
+
+			p := nearlyExhausted(t, &cfg, 2)
+			old := p.cipher
+
+			// Use the cipher up to its very last byte, in reads that are not block-aligned.
+			for _, size := range []int{1, 100, 27} {
+				n, err := p.Read(make([]byte, size))
+				is.NoError(err)
+				is.Equal(size, n)
+			}
+			is.Same(old, p.cipher, "the cipher should be used up to its limit")
+
+			// The next byte needs a new cipher.
+			buf := make([]byte, 1024)
+			n, err := p.Read(buf)
+			is.NoError(err)
+			is.Equal(len(buf), n)
+			is.NotEqual(make([]byte, len(buf)), buf, "output should not be all zeros")
+			is.NotSame(old, p.cipher, "Read should install a new cipher")
+			is.True(*old == chacha20.Cipher{}, "Read should wipe the old cipher")
+			is.Equal(uint64(len(buf)), p.usage, "usage should restart with the new key")
+		})
+	}
+}
+
+// Test_PRNG_ReadAcrossCipherLimit verifies a single read that is larger than what the cipher has left.
+func Test_PRNG_ReadAcrossCipherLimit(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	cfg := DefaultConfig()
+	p := nearlyExhausted(t, &cfg, 1)
+	old := p.cipher
+
+	n, err := p.Read(make([]byte, 65))
+	is.NoError(err)
+	is.Equal(65, n)
+	is.NotSame(old, p.cipher)
+	is.Equal(uint64(65), p.usage)
+}
+
+// Test_PRNG_CipherLimitDuringRekey verifies that reaching the limit while a background rekey is in
+// progress does not disturb that rekey.
+func Test_PRNG_CipherLimitDuringRekey(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	cfg := DefaultConfig()
+	cfg.EnableKeyRotation = true
+	p := nearlyExhausted(t, &cfg, 1)
+	p.rekeying.Store(1) // a background rekey is running
+
+	_, err := p.Read(make([]byte, 128))
+	is.NoError(err)
+	is.Equal(uint32(1), p.rekeying.Load(), "the background rekey still owns the flag")
+
+	// The background rekey finishes, and the next Read installs its cipher.
+	stream, err := newCipher()
+	is.NoError(err)
+	p.next.Store(stream)
+	_, err = p.Read(make([]byte, 32))
+	is.NoError(err)
+	is.Same(stream, p.cipher)
+	is.Equal(uint32(0), p.rekeying.Load())
+}
+
+// failingReader is an entropy source that always fails.
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+// Test_PRNG_CipherLimit_EntropyFailure verifies that Read returns an error, rather than panicking,
+// if a new cipher cannot be created, and that it recovers afterwards.
+//
+// It replaces the global rand.Reader, which background rekeys started by other tests may be
+// reading, so it runs itself again in a separate process.
+func Test_PRNG_CipherLimit_EntropyFailure(t *testing.T) {
+	is := assert.New(t)
+
+	const childEnv = "PRNG_TEST_ENTROPY_FAILURE"
+	if os.Getenv(childEnv) == "" {
+		t.Parallel()
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.v")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		is.NoError(err, "child process failed:\n%s", out)
+		is.Contains(string(out), "--- PASS: "+t.Name(), "child process should run the test")
+		return
+	}
+
+	cfg := DefaultConfig()
+	p := nearlyExhausted(t, &cfg, 1)
+
+	errEntropy := errors.New("entropy unavailable")
+	source := rand.Reader
+	t.Cleanup(func() { rand.Reader = source })
+	rand.Reader = failingReader{errEntropy}
+
+	n, err := p.Read(make([]byte, 128))
+	is.ErrorIs(err, errEntropy)
+	is.Zero(n)
+
+	rand.Reader = source
+	n, err = p.Read(make([]byte, 128))
+	is.NoError(err, "Read should recover once entropy is available")
+	is.Equal(128, n)
 }
