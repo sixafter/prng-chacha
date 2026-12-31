@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"golang.org/x/crypto/chacha20"
 )
 
 // Test_PRNG_Read validates that a single call to Read fills the buffer with random (non-zero) data.
@@ -309,8 +310,87 @@ func Test_PRNG_RekeyMechanism(t *testing.T) {
 	is.NoError(err)
 
 	// Verify flag was set (this is synchronous and deterministic)
-	is.Equal(uint32(1), atomic.LoadUint32(&p.rekeying))
+	is.Equal(uint32(1), p.rekeying.Load())
 	is.Equal(uint64(128), atomic.LoadUint64(&p.usage))
+}
+
+// Test_PRNG_RekeyDoesNotLeakZeroKeystream is a regression test for a race in which the
+// background rekey wiped a cipher that a concurrent Read was still using. That Read then
+// returned the keystream of an all-zero key and nonce, which anyone can reproduce.
+func Test_PRNG_RekeyDoesNotLeakZeroKeystream(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	const (
+		numReads = 20000
+		readSize = 4096
+		tailSize = 32
+	)
+
+	// The output of a wiped cipher. A cipher wiped partway through a read restarts at
+	// block zero, so the end of that read always falls within the first readSize bytes.
+	zeroKeystream := make([]byte, 2*readSize)
+	(&chacha20.Cipher{}).XORKeyStream(zeroKeystream, zeroKeystream)
+
+	// Rekey as often as possible on a single shard. The zero buffer makes the output pure keystream.
+	r, err := NewReader(
+		WithEnableKeyRotation(true),
+		WithMaxBytesPerKey(1),
+		WithShards(1),
+		WithZeroBuffer(true),
+		WithStats(true),
+	)
+	is.NoError(err)
+
+	predictable := 0
+	buf := make([]byte, readSize)
+	for i := 0; i < numReads; i++ {
+		if _, err := r.Read(buf); err != nil {
+			t.Fatalf("Read %d failed: %v", i, err)
+		}
+		if bytes.Contains(zeroKeystream, buf[readSize-tailSize:]) {
+			predictable++
+		}
+	}
+
+	is.Zero(predictable, "%d of %d reads returned all-zero-key output", predictable, numReads)
+	is.Positive(r.Stats().KeyRotations, "the test must trigger key rotations")
+}
+
+// Test_PRNG_RekeyInstallsCipherOnRead verifies that a background rekey leaves the active
+// cipher intact, and that the next Read installs the replacement and wipes the old key.
+func Test_PRNG_RekeyInstallsCipherOnRead(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	cfg := DefaultConfig()
+	cfg.MaxBytesPerKey = 64
+	cfg.EnableKeyRotation = true
+
+	p, err := newPRNG(&cfg, &atomic.Uint64{})
+	is.NoError(err)
+
+	// Exceed the threshold, then wait for the replacement cipher.
+	old := p.cipher
+	_, err = p.Read(make([]byte, 128))
+	is.NoError(err)
+	if !is.Eventually(func() bool { return p.next.Load() != nil }, 5*time.Second, time.Millisecond) {
+		return
+	}
+
+	replacement := p.next.Load()
+	is.Same(old, p.cipher, "rekey must not replace the active cipher")
+	is.False(*old == chacha20.Cipher{}, "rekey must not wipe the active cipher")
+
+	// Stay under the threshold so that this Read does not trigger another rekey.
+	_, err = p.Read(make([]byte, 32))
+	is.NoError(err)
+
+	is.Same(replacement, p.cipher, "Read should install the replacement cipher")
+	is.True(*old == chacha20.Cipher{}, "Read should wipe the old cipher")
+	is.Nil(p.next.Load(), "the replacement should be consumed")
+	is.Equal(uint64(32), p.usage, "usage should restart with the new key")
+	is.Equal(uint32(0), p.rekeying.Load(), "further rekeys should be allowed")
 }
 
 // Test_PRNG_Read_Shards verifies that a single call to Read only accesses
@@ -396,6 +476,7 @@ func Test_PRNG_Reader_Config(t *testing.T) {
 		UseZeroBuffer:     true,
 		DefaultBufferSize: 128,
 		Shards:            4,
+		EnableStats:       true,
 	}
 
 	// Construct via functional options
@@ -409,6 +490,7 @@ func Test_PRNG_Reader_Config(t *testing.T) {
 		WithZeroBuffer(want.UseZeroBuffer),
 		WithDefaultBufferSize(want.DefaultBufferSize),
 		WithShards(want.Shards),
+		WithStats(want.EnableStats),
 	)
 	is.NoError(err)
 
@@ -521,11 +603,12 @@ func Test_PRNG_KeyRotationTracking(t *testing.T) {
 		WithMaxRekeyAttempts(cfg.MaxRekeyAttempts),
 		WithEnableKeyRotation(cfg.EnableKeyRotation),
 		WithShards(cfg.Shards),
+		WithStats(true),
 	)
 	is.NoError(err)
 
 	// Initial state: no rotations should have occurred yet
-	stats := r.(*reader).Stats()
+	stats := r.Stats()
 	is.Equal(uint64(0), stats.KeyRotations, "Initial rotation count should be 0")
 
 	// Generate enough data across multiple shards to trigger several rekeys
@@ -542,7 +625,7 @@ func Test_PRNG_KeyRotationTracking(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 
 	// Verify that key rotations occurred
-	stats = r.(*reader).Stats()
+	stats = r.Stats()
 	is.Greater(stats.KeyRotations, uint64(0), "KeyRotations should be > 0 after heavy usage")
 
 	// Verify bytes generated counter is also tracking correctly
@@ -569,6 +652,7 @@ func Test_PRNG_Stats_Concurrent(t *testing.T) {
 		WithMaxBytesPerKey(cfg.MaxBytesPerKey),
 		WithEnableKeyRotation(cfg.EnableKeyRotation),
 		WithShards(cfg.Shards),
+		WithStats(true),
 	)
 	is.NoError(err)
 
@@ -593,9 +677,37 @@ func Test_PRNG_Stats_Concurrent(t *testing.T) {
 
 	wg.Wait() // All reads guaranteed complete—no sleep needed
 
-	stats := r.(*reader).Stats()
+	stats := r.Stats()
 	expectedBytes := uint64(numGoroutines * readsPerRoutine * bufferSize)
 
 	is.Equal(expectedBytes, stats.BytesGenerated, "BytesGenerated should match total reads")
 	is.Equal(uint64(0), stats.KeyRotations, "KeyRotations should be 0 when disabled")
+}
+
+// Test_PRNG_Stats_Disabled verifies that statistics are off by default, and that
+// neither reads nor key rotations are counted while they are off.
+func Test_PRNG_Stats_Disabled(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	r, err := NewReader()
+	is.NoError(err)
+	is.False(r.Config().EnableStats, "statistics should be off by default")
+
+	_, err = r.Read(make([]byte, 64))
+	is.NoError(err)
+	is.Equal(Stats{}, r.Stats(), "reads should not be counted")
+
+	// Rotate the key of a single instance, which makes completion of the rekey observable.
+	cfg := DefaultConfig()
+	cfg.MaxBytesPerKey = 1
+	cfg.EnableKeyRotation = true
+
+	var rotations atomic.Uint64
+	p, err := newPRNG(&cfg, &rotations)
+	is.NoError(err)
+	_, err = p.Read(make([]byte, 64))
+	is.NoError(err)
+	is.Eventually(func() bool { return p.next.Load() != nil }, 5*time.Second, time.Millisecond)
+	is.Zero(rotations.Load(), "key rotations should not be counted")
 }
